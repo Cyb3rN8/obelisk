@@ -3,11 +3,14 @@
 
 // Native Antigravity IDE / CLI provider adapter (`~/.gemini/antigravity*`).
 // Reads `.system_generated/logs/transcript.jsonl` directly in read-only mode
-// without touching SQLite or external host state.
+// and consults `conversation_summaries.db` (read-only) to exclude workflow/subagent
+// child sessions and enrich human titles & workspace paths.
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 
 import {
   normalizeObservedCwd,
@@ -30,11 +33,13 @@ import type {
 } from './types.ts';
 
 export const name = 'antigravity';
-export const ANTIGRAVITY_CANONICAL_TRANSCRIPT_MARKER = '__antigravity_canonical_transcript_v1__';
-const CURSOR_TAG = 'antigravity-transcript-v1';
+export const ANTIGRAVITY_CANONICAL_TRANSCRIPT_MARKER = '__antigravity_canonical_transcript_v2__';
+const CURSOR_TAG = 'antigravity-transcript-v2';
 
 const APP_SUBDIR = join('antigravity', 'brain');
 const CLI_SUBDIR = join('antigravity-cli', 'brain');
+const APP_SUMMARIES_DB_REL = join('antigravity', 'conversation_summaries.db');
+const CLI_SUMMARIES_DB_REL = join('antigravity-cli', 'conversation_summaries.db');
 const TRANSCRIPT_REL = join('.system_generated', 'logs', 'transcript.jsonl');
 
 const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g;
@@ -168,13 +173,110 @@ interface PendingToolCall {
 interface UnitMeta {
   readonly transcriptPath?: string;
   readonly cursor?: string;
+  readonly preferredTitle?: string | null;
+  readonly fallbackWorkspace?: string | null;
   readonly tombstone?: true;
+  readonly excluded?: true;
+}
+
+interface AntigravitySummariesMetadata {
+  readonly excludedIds: Set<string>;
+  readonly titleById: Map<string, string>;
+  readonly workspaceById: Map<string, string>;
+}
+
+function parseFirstWorkspaceUri(raw: unknown, homeDir: string): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let uris: unknown;
+  try {
+    uris = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(uris)) return null;
+  for (const item of uris) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    let candidate: string | null = null;
+    if (item.startsWith('file://')) {
+      try {
+        candidate = fileURLToPath(item);
+      } catch {
+        candidate = null;
+      }
+    } else if (isAbsolute(item)) {
+      candidate = item;
+    }
+    const norm = normalizeObservedCwd(candidate);
+    if (norm && !isSystemPath(norm, homeDir)) {
+      return norm;
+    }
+  }
+  return null;
+}
+
+export function readAntigravitySummariesMetadata(
+  effectiveRoot: string,
+  homeDir: string,
+): AntigravitySummariesMetadata {
+  const excludedIds = new Set<string>();
+  const titleById = new Map<string, string>();
+  const workspaceById = new Map<string, string>();
+  const dbPaths = [
+    join(effectiveRoot, APP_SUMMARIES_DB_REL),
+    join(effectiveRoot, CLI_SUMMARIES_DB_REL),
+  ];
+  for (const dbPath of dbPaths) {
+    if (!existsSync(dbPath)) continue;
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = db.prepare(
+        'SELECT conversation_id, title, workspace_uris, agent_name, nesting_depth, parent_conversation_id FROM conversation_summaries',
+      ).all() as Array<{
+        conversation_id?: unknown;
+        title?: unknown;
+        workspace_uris?: unknown;
+        agent_name?: unknown;
+        nesting_depth?: unknown;
+        parent_conversation_id?: unknown;
+      }>;
+      for (const row of rows) {
+        const cid = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
+        if (!cid) continue;
+        const agentName = typeof row.agent_name === 'string' ? row.agent_name.trim() : '';
+        const parentId = typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : '';
+        const depth = typeof row.nesting_depth === 'number' ? row.nesting_depth : Number(row.nesting_depth ?? 0);
+        if (agentName !== '' || parentId !== '' || (Number.isFinite(depth) && depth > 0)) {
+          excludedIds.add(cid);
+          continue;
+        }
+        const title = typeof row.title === 'string' ? firstLineTitle(row.title) : null;
+        if (title && !titleById.has(cid)) {
+          titleById.set(cid, title);
+        }
+        if (!workspaceById.has(cid)) {
+          const ws = parseFirstWorkspaceUri(row.workspace_uris, homeDir);
+          if (ws) workspaceById.set(cid, ws);
+        }
+      }
+    } catch {
+      // Best-effort read-only metadata: ignore missing/locked/legacy SQLite stores.
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return { excludedIds, titleById, workspaceById };
 }
 
 function parseTranscriptFile(
   transcriptPath: string,
   sessionId: string,
   homeDir: string,
+  meta?: Pick<UnitMeta, 'preferredTitle' | 'fallbackWorkspace'>,
 ): { records: TranscriptRecord[]; cursor: string } {
   let beforeSig: string;
   let text: string;
@@ -260,6 +362,10 @@ function parseTranscriptFile(
       observedCwd = candidate;
     }
   }
+  if (observedCwd === null && meta?.fallbackWorkspace) {
+    const gitRoot = findGitAncestor(meta.fallbackWorkspace, gitCache);
+    observedCwd = gitRoot ?? meta.fallbackWorkspace;
+  }
 
   const out: TranscriptRecord[] = [];
   const pendingCalls: PendingToolCall[] = [];
@@ -267,7 +373,7 @@ function parseTranscriptFile(
   let startedAt: string | null = null;
   let endedAt: string | null = null;
   let messageCount = 0;
-  let title: string | null = null;
+  let title: string | null = meta?.preferredTitle ?? null;
 
   const trackTs = (ts: string | null) => {
     if (!ts) return;
@@ -400,7 +506,19 @@ function parseTranscriptFile(
     source: name,
   });
 
-  return { records: out, cursor: beforeSig };
+  return {
+    records: out,
+    cursor: buildAntigravityCursor(beforeSig, meta?.preferredTitle ?? null, meta?.fallbackWorkspace ?? null),
+  };
+}
+
+function buildAntigravityCursor(
+  baseSig: string,
+  preferredTitle: string | null,
+  fallbackWorkspace: string | null,
+): string {
+  if (!preferredTitle && !fallbackWorkspace) return baseSig;
+  return `${baseSig}:meta=${JSON.stringify([preferredTitle ?? '', fallbackWorkspace ?? ''])}`;
 }
 
 export function createAntigravityProvider({
@@ -446,7 +564,15 @@ export function createAntigravityProvider({
         ctx.reportIncompleteInventory?.(sourceInventoryIssue(path, error));
       };
 
-      const discovered = new Map<string, { sessionId: string; transcriptPath: string; mtimeMs: number; cursor: string }>();
+      const summariesMeta = readAntigravitySummariesMetadata(effectiveRoot, homeDir);
+      const discovered = new Map<string, {
+        sessionId: string;
+        transcriptPath: string;
+        mtimeMs: number;
+        cursor: string;
+        preferredTitle: string | null;
+        fallbackWorkspace: string | null;
+      }>();
 
       for (const brainRoot of brainRoots) {
         let entries;
@@ -462,6 +588,8 @@ export function createAntigravityProvider({
         }
         for (const entry of entries) {
           if (entry.name.startsWith('.') || !entry.isDirectory()) continue;
+          const sid = antigravitySessionId(entry.name);
+          if (summariesMeta.excludedIds.has(sid)) continue;
           const transcriptPath = normalize(join(brainRoot, entry.name, TRANSCRIPT_REL));
           let st;
           try {
@@ -472,11 +600,20 @@ export function createAntigravityProvider({
             continue;
           }
           if (!st.isFile()) continue;
-          const sid = antigravitySessionId(entry.name);
-          const cursor = `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.dev}:${st.ino}:${CURSOR_TAG}`;
+          const preferredTitle = summariesMeta.titleById.get(sid) ?? null;
+          const fallbackWorkspace = summariesMeta.workspaceById.get(sid) ?? null;
+          const baseSig = `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.dev}:${st.ino}:${CURSOR_TAG}`;
+          const cursor = buildAntigravityCursor(baseSig, preferredTitle, fallbackWorkspace);
           const prev = discovered.get(sid);
           if (!prev || st.mtimeMs >= prev.mtimeMs) {
-            discovered.set(sid, { sessionId: sid, transcriptPath, mtimeMs: st.mtimeMs, cursor });
+            discovered.set(sid, {
+              sessionId: sid,
+              transcriptPath,
+              mtimeMs: st.mtimeMs,
+              cursor,
+              preferredTitle,
+              fallbackWorkspace,
+            });
           }
         }
       }
@@ -496,7 +633,12 @@ export function createAntigravityProvider({
         units.push({
           key,
           sessionId: item.sessionId,
-          meta: { transcriptPath: item.transcriptPath, cursor: item.cursor } satisfies UnitMeta,
+          meta: {
+            transcriptPath: item.transcriptPath,
+            cursor: item.cursor,
+            preferredTitle: item.preferredTitle,
+            fallbackWorkspace: item.fallbackWorkspace,
+          } satisfies UnitMeta,
           retractSessionIds: [item.sessionId],
         });
       }
@@ -506,6 +648,15 @@ export function createAntigravityProvider({
           const oldPath = normalize(old.jsonlPath);
           if (!brainRoots.some((br) => inside(br, oldPath))) continue;
           if (live.has(old.sessionId)) continue;
+          if (summariesMeta.excludedIds.has(old.sessionId)) {
+            units.push({
+              key: oldPath,
+              sessionId: old.sessionId,
+              retractSessionIds: [old.sessionId],
+              meta: { tombstone: true, excluded: true } satisfies UnitMeta,
+            });
+            continue;
+          }
           try {
             statSync(oldPath);
             // File still exists (for instance eclipsed by newer duplicate); do not retract.
@@ -527,6 +678,9 @@ export function createAntigravityProvider({
     *parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
       const meta = unit.meta as UnitMeta;
       if (meta.tombstone) {
+        if (meta.excluded) {
+          return '0:0:antigravity-excluded-tombstone';
+        }
         try {
           statSync(unit.key);
           throw new RetryableSourceReadError(unit.key, `Antigravity transcript reappeared before retraction: ${unit.key}`);
@@ -536,7 +690,7 @@ export function createAntigravityProvider({
         return '0:0:antigravity-tombstone';
       }
       const transcriptPath = meta.transcriptPath ?? unit.key;
-      const parsed = parseTranscriptFile(transcriptPath, unit.sessionId, homeDir);
+      const parsed = parseTranscriptFile(transcriptPath, unit.sessionId, homeDir, meta);
       yield* parsed.records;
       return parsed.cursor;
     },

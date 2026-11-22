@@ -220,3 +220,103 @@ test('antigravity provider indexes both brain roots, cleans text, extracts repo 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+function createSummariesDb(dbPath, rows) {
+  mkdirSync(join(dbPath, '..'), { recursive: true });
+  const sdb = new DatabaseSync(dbPath);
+  try {
+    sdb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL DEFAULT '',
+        agent_name TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        parent_conversation_id TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    const stmt = sdb.prepare(
+      'INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, agent_name, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    for (const r of rows) {
+      stmt.run(
+        r.id,
+        r.title ?? '',
+        r.workspaceUris ? JSON.stringify(r.workspaceUris) : '',
+        r.agentName ?? '',
+        r.nestingDepth ?? 0,
+        r.parentId ?? '',
+      );
+    }
+  } finally {
+    sdb.close();
+  }
+}
+
+test('antigravity provider excludes workflow/subagent sessions via conversation_summaries.db, enriches title/cwd, and retracts previously indexed subagents', () => {
+  const root = makeTempDir('obelisk-native-agy-filter-');
+  const home = join(root, 'home');
+  const geminiRoot = join(home, '.gemini');
+  const repoDir = join(root, 'repo-beta');
+  mkdirSync(join(repoDir, '.git'), { recursive: true });
+
+  const convUser = 'aaaa1111-1111-4111-8111-111111111111';
+  const convWorkflow = 'bbbb2222-2222-4222-8222-222222222222';
+  const convSubagent = 'cccc3333-3333-4333-8333-333333333333';
+  const convLateSub = 'dddd4444-4444-4444-8444-444444444444';
+
+  const makeSimpleRow = (text) => ([
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-11-22T01:00:00Z',
+      content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>`,
+    },
+  ]);
+
+  writeTranscript(geminiRoot, 'antigravity', convUser, makeSimpleRow('很长的原始用户请求第一句话用于测试兜底'));
+  writeTranscript(geminiRoot, 'antigravity', convWorkflow, makeSimpleRow('你是历史任务轨迹分析员 workflow 子任务'));
+  writeTranscript(geminiRoot, 'antigravity-cli', convSubagent, makeSimpleRow('research subagent 任务'));
+  writeTranscript(geminiRoot, 'antigravity', convLateSub, makeSimpleRow('稍后被标记为子会话的记录'));
+
+  const summariesDbPath = join(geminiRoot, 'antigravity', 'conversation_summaries.db');
+  createSummariesDb(summariesDbPath, [
+    { id: convUser, title: '简短人类标题', workspaceUris: [`file://${repoDir}`] },
+    { id: convWorkflow, agentName: 'self', nestingDepth: 0, parentId: '' },
+    { id: convSubagent, agentName: 'research', nestingDepth: 1, parentId: convUser },
+  ]);
+
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  const provider = createAntigravityProvider({ rootDir: geminiRoot, homeDir: home });
+  try {
+    const first = runIndex(db, provider);
+    assert.equal(first.result.complete, true);
+    const sessions = db.prepare("SELECT id, title, project_path FROM sessions WHERE source='antigravity' ORDER BY id").all();
+    assert.deepEqual(sessions.map((s) => s.id), [convUser, convLateSub]);
+    assert.equal(sessions[0].title, '简短人类标题');
+    assert.equal(sessions[0].project_path, repoDir);
+
+    // Cursor must stabilize across re-runs when metadata did not change.
+    assert.equal(runIndex(db, provider).plan.items.length, 0);
+
+    // Marking convLateSub as a workflow subagent in summaries db retracts it even though transcript.jsonl remains on disk.
+    const sdb = new DatabaseSync(summariesDbPath);
+    try {
+      sdb.prepare(
+        'INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, agent_name, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(convLateSub, '', '', 'self', 0, '');
+    } finally {
+      sdb.close();
+    }
+    const second = runIndex(db, provider);
+    assert.equal(second.plan.items.length, 1);
+    const remaining = db.prepare("SELECT id FROM sessions WHERE source='antigravity' ORDER BY id").all();
+    assert.deepEqual(remaining.map((s) => s.id), [convUser]);
+    assert.equal(runIndex(db, provider).plan.items.length, 0);
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
