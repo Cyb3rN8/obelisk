@@ -162,27 +162,54 @@ async function main() {
         '--after': 'after', '--before': 'before', '--source': 'source',
       };
       const rest = args.slice(1);
-      for (let i = 0; i < rest.length; i++) {
-        const arg = rest[i];
-        if (arg === '--') {
-          textParts.push(...rest.slice(i + 1));
-          break;
+      const parseSearchArgs = (allowLeadingFlag: boolean) => {
+        let parsedNonce: string | undefined;
+        let parsedRefresh = true;
+        const parsedText: string[] = [];
+        const parsedOpts: Record<string, unknown> = {};
+        for (let i = 0; i < rest.length; i++) {
+          const arg = rest[i];
+          if (arg === '--') {
+            parsedText.push(...rest.slice(i + 1));
+            break;
+          }
+          // Preserve the positional text argument, even when it names a flag, unless parsing flag-first.
+          if (i === 0 && !allowLeadingFlag) { parsedText.push(arg); continue; }
+          if (arg === '--no-refresh') { parsedRefresh = false; continue; }
+          if (arg === '--nonce' || Object.hasOwn(valueFlags, arg)) {
+            const value = rest[++i];
+            if (!value) throw new Error(`${arg} requires a value`);
+            if (arg === '--nonce') {
+              if (allowLeadingFlag && value.startsWith('--')) throw new Error(`${arg} requires a value`);
+              parsedNonce = value;
+            } else if (['--limit', '--context-limit', '--snippet-tokens'].includes(arg)) {
+              const parsedNum = Number(value);
+              if (!Number.isInteger(parsedNum) || parsedNum < 0) throw new Error(`${arg} requires a non-negative integer`);
+              parsedOpts[valueFlags[arg]] = parsedNum;
+            } else {
+              if (allowLeadingFlag && value.startsWith('--')) throw new Error(`${arg} requires a value`);
+              parsedOpts[valueFlags[arg]] = value;
+            }
+          } else if (arg.startsWith('--')) throw new Error(`Unknown --search option: ${arg}`);
+          else parsedText.push(arg);
         }
-        // Preserve the positional text argument, even when it names a flag.
-        if (i === 0) { textParts.push(arg); continue; }
-        if (arg === '--no-refresh') { refresh = false; continue; }
-        if (arg === '--nonce' || Object.hasOwn(valueFlags, arg)) {
-          const value = rest[++i];
-          if (!value) throw new Error(`${arg} requires a value`);
-          if (arg === '--nonce') nonce = value;
-          else if (['--limit', '--context-limit', '--snippet-tokens'].includes(arg)) {
-            const parsed = Number(value);
-            if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${arg} requires a non-negative integer`);
-            searchOpts[valueFlags[arg]] = parsed;
-          } else searchOpts[valueFlags[arg]] = value;
-        } else if (arg.startsWith('--')) throw new Error(`Unknown --search option: ${arg}`);
-        else textParts.push(arg);
+        return { nonce: parsedNonce, refresh: parsedRefresh, textParts: parsedText, searchOpts: parsedOpts };
+      };
+      const firstIsKnownFlag = rest[0] === '--no-refresh' || rest[0] === '--nonce' || Object.hasOwn(valueFlags, rest[0]);
+      let parsed: ReturnType<typeof parseSearchArgs> | undefined;
+      if (firstIsKnownFlag) {
+        try {
+          const candidate = parseSearchArgs(true);
+          if (candidate.textParts.length > 0) parsed = candidate;
+        } catch {
+          // Fall back to positional-first parsing (e.g. `--search --limit --project-path /p`).
+        }
       }
+      if (!parsed) parsed = parseSearchArgs(false);
+      nonce = parsed.nonce;
+      refresh = parsed.refresh;
+      textParts.push(...parsed.textParts);
+      Object.assign(searchOpts, parsed.searchOpts);
       if (!textParts.length) throw new Error('--search requires text');
       if (!refresh && nonce) throw new Error('--nonce cannot be combined with --no-refresh: identifying the invoking session needs the refresh that --no-refresh skips');
       emit(searchText(textParts.join(' '), searchOpts, { invocationNonce: nonce }, { refresh }));

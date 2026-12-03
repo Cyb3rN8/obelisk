@@ -251,6 +251,17 @@ test('--search preserves option-like positional text and supports the -- delimit
   assert.equal(scoped.status, 0, scoped.stderr || scoped.stdout);
   assert.deepEqual(JSON.parse(scoped.stdout).map(row => row.message.uuid), ['target-1']);
 
+  for (const parts of [
+    ['--limit', '10', '--no-refresh', '--', 'needle'],
+    ['--limit', '10', '--project-path', projectPath, 'needle'],
+    ['--no-refresh', 'needle'],
+  ]) {
+    const leading = runRuntime(['--search', ...parts], { home });
+    assert.equal(leading.status, 0, `${parts.join(' ')}: ${leading.stderr || leading.stdout}`);
+    const ids = JSON.parse(leading.stdout).map(row => row.message.uuid).sort();
+    assert.deepEqual(ids, parts.includes(projectPath) ? ['target-1'] : ['other-1', 'target-1']);
+  }
+
   for (const [parts, error] of [
     [['--'], '--search requires text'],
     [['needle', '--limit'], '--limit requires a value'],
