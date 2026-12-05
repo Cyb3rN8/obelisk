@@ -13,6 +13,7 @@ import {
   searchText,
   searchSessionsText,
   indexStatus,
+  watchTargets,
   SEARCH_SESSIONS_PROTOCOL,
   executeQuery,
   executeAttune,
@@ -21,6 +22,7 @@ import {
 interface BuildResult {
   skip?: boolean;
   complete?: boolean;
+  committedCount?: number;
   reason?: string;
   error?: string;
   inventoryIssues?: { provider?: unknown; path?: unknown; error?: unknown }[];
@@ -120,6 +122,16 @@ async function main() {
     } catch (error) { fail(error); }
     return;
   }
+  if (args[0] === '--watch-targets') {
+    try {
+      for (const arg of args.slice(1)) {
+        if (arg === '--json') continue;
+        throw new Error(`Unknown --watch-targets option: ${arg}`);
+      }
+      emit(watchTargets());
+    } catch (error) { fail(error); }
+    return;
+  }
   // `--build` refreshes incrementally: sessions whose transcript has since been
   // deleted keep their indexed rows. `--rebuild` is the destructive path — it
   // empties every indexed table and republishes only what is still readable on
@@ -127,7 +139,28 @@ async function main() {
   if (args[0] === '--build' || args[0] === '--rebuild') {
     const force = args[0] === '--rebuild';
     try {
-      const result = buildIndex({ force, ignoreRecentBuild: true }) as BuildResult;
+      let asDaemon = process.env.OBELISK_IGNORE_DAEMON_OWNERSHIP === '1';
+      const changedPaths: string[] = [];
+      for (let i = 1; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === '--as-daemon') {
+          asDaemon = true;
+        } else if (arg === '--json') {
+          continue;
+        } else if (arg === '--changed-path') {
+          const value = args[++i];
+          if (!value) throw new Error('--changed-path requires a value');
+          changedPaths.push(value);
+        } else {
+          throw new Error(`Unknown ${args[0]} option: ${arg}`);
+        }
+      }
+      const result = buildIndex({
+        force,
+        ignoreRecentBuild: true,
+        ...(asDaemon ? { ignoreDaemonOwnership: true } : {}),
+        ...(changedPaths.length > 0 ? { changedPaths } : {}),
+      }) as BuildResult;
       // A force run publishes one complete snapshot or nothing, so anything
       // short of complete failed. An incremental run only fails when it could
       // not run at all for a reason the operator has to fix.
@@ -143,6 +176,7 @@ async function main() {
       process.stdout.write(JSON.stringify({
         ok: true,
         db: DB_PATH,
+        committedCount: typeof result.committedCount === 'number' ? result.committedCount : 0,
         ...(result.skip === true ? { skipped: result.reason } : {}),
       }) + '\n');
     } catch (error) { fail(error); }
@@ -255,7 +289,7 @@ async function main() {
     }
     return;
   }
-  process.stderr.write('Usage:\n  obelisk install [skills options]\n  obelisk --build\n  obelisk --rebuild            (destructive: drops the index and re-reads only\n                               transcripts still on disk)\n  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [--no-refresh] [-- literal text...]\n  obelisk --search-sessions [--no-refresh]   (JSON request on stdin: {"text": "...", "limit": N, ...})\n  obelisk --status\n  obelisk --query <file.js>\n  obelisk --attune <file.js>\n');
+  process.stderr.write('Usage:\n  obelisk install [skills options]\n  obelisk --build [--as-daemon] [--json] [--changed-path PATH]...\n  obelisk --rebuild [--as-daemon] [--json]  (destructive: drops the index and re-reads only\n                               transcripts still on disk)\n  obelisk --watch-targets\n  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [--no-refresh] [-- literal text...]\n  obelisk --search-sessions [--no-refresh]   (JSON request on stdin: {"text": "...", "limit": N, ...})\n  obelisk --status\n  obelisk --query <file.js>\n  obelisk --attune <file.js>\n');
   process.exitCode = 1;
 }
 

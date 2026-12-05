@@ -108,6 +108,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_turn_duration
 CREATE INDEX IF NOT EXISTS idx_tc_session_name ON tool_calls(session_id, name);
 CREATE INDEX IF NOT EXISTS idx_tc_message ON tool_calls(message_uuid);
 CREATE INDEX IF NOT EXISTS idx_tc_file ON tool_calls(file_path);
+CREATE INDEX IF NOT EXISTS idx_tc_handoff_md ON tool_calls(file_path, name, session_id, message_uuid)
+  WHERE name IN ('Write', 'Edit', 'Read') AND file_path LIKE '%handoff%' AND file_path LIKE '%.md';
 CREATE INDEX IF NOT EXISTS idx_tr_session ON tool_results(session_id);
 CREATE INDEX IF NOT EXISTS idx_tr_message ON tool_results(message_uuid);
 CREATE INDEX IF NOT EXISTS idx_tr_failure_session ON tool_results(session_id)

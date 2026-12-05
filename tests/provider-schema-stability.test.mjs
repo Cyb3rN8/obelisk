@@ -12,10 +12,10 @@ test('canonical transcript persistence schema changes only by explicit decision'
   const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url));
   assert.equal(
     createHash('sha256').update(schema).digest('hex'),
-    // 2026-11-15: merged upstream's retained-unit checkpoint columns (upstream pin 71c4ecef...).
+    // 2026-12-05: added partial covering index idx_tc_handoff_md on tool_calls.
     // LOCAL: this branch also carries tool_errors_fts and session_edges, so the pin
-    // diverges from upstream's by exactly those tables.
-    'b85051f13475aa286756d82453a6319716c600e5414ee7450e127a2f74cae9e8',
+    // diverges from upstream's by those tables and idx_tc_handoff_md.
+    '610b0671fdf9e06174eab987270d572315658e21d9ff4ad721f182abb5abb18a',
   );
 });
 

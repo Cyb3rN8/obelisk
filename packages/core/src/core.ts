@@ -31,6 +31,7 @@ import { nodeSqliteTransactionAdapter } from './tx.ts';
 import { runRetryableWriteTransaction } from './write-coordinator.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import { writerLockPathFor } from './writer-lease.ts';
 
 export { buildIndex, DB_PATH };
 
@@ -571,6 +572,68 @@ export function indexStatus(): IndexStatus {
   } finally {
     db.close();
   }
+}
+
+export interface SerializedWatchTarget {
+  kind: 'tree' | 'file';
+  path: string;
+  providers: string[];
+  fileNames?: string[];
+  hasMatcher?: boolean;
+}
+
+export interface WatchTargetsReport {
+  version: number;
+  platform: NodeJS.Platform;
+  dbPath: string;
+  writerLockPath: string;
+  trees: Omit<SerializedWatchTarget, 'kind'>[];
+  files: Omit<SerializedWatchTarget, 'kind'>[];
+}
+
+// Read-only effective watcher target configuration for external daemon shells.
+export function watchTargets(): WatchTargetsReport {
+  const settings = readPersistedProviderSettings();
+  if (!settings.ok) {
+    throw new Error(settings.error ?? 'Obelisk settings are unreadable');
+  }
+  const runtime = createConfiguredBuiltinProviderRuntime(settings.settings, {
+    openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+    openHermesStore: openHermesStoreWithNodeSqlite,
+    openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+  });
+  const providersByKey = new Map<string, string[]>();
+  for (const provider of runtime.registry.list()) {
+    const root = runtime.roots[provider.name] ?? provider.descriptor.defaultRoot;
+    for (const target of provider.watchTargets(root)) {
+      const key = `${target.kind}:${target.path}`;
+      const list = providersByKey.get(key) ?? [];
+      if (!list.includes(provider.name)) list.push(provider.name);
+      providersByKey.set(key, list);
+    }
+  }
+  const merged = runtime.registry.watchTargets(runtime.roots);
+  const trees: Omit<SerializedWatchTarget, 'kind'>[] = [];
+  const files: Omit<SerializedWatchTarget, 'kind'>[] = [];
+  for (const target of merged) {
+    const key = `${target.kind}:${target.path}`;
+    const item = {
+      path: target.path,
+      providers: providersByKey.get(key) ?? [],
+      ...(target.fileNames ? { fileNames: [...target.fileNames] } : {}),
+      ...(typeof target.matches === 'function' ? { hasMatcher: true } : {}),
+    };
+    if (target.kind === 'tree') trees.push(item);
+    else files.push(item);
+  }
+  return {
+    version: 1,
+    platform: process.platform,
+    dbPath: DB_PATH,
+    writerLockPath: writerLockPathFor(DB_PATH),
+    trees,
+    files,
+  };
 }
 
 // Execute a read-only CodeAct query script and resolve its returned value.

@@ -69,6 +69,8 @@ interface BuildIndexOptions {
   // imply this; the carve-out is always explicit (ADR 0006 amendment).
   ignoreDaemonOwnership?: boolean;
   providerRegistry?: ProviderRegistry;
+  // When set (daemon changed-path mode), restrict discovery to these paths.
+  changedPaths?: string[];
   // 'strict' disables cooperative append: a full-inventory refresh that acts
   // as its caller's reconciliation verifies prefixes instead of trusting
   // append-only growth (RFC #172). Defaults to 'normal'; force builds are
@@ -269,7 +271,7 @@ function ensureReadableSchema(): { ready: boolean; reason?: string } {
   }
 }
 
-function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, readMode = 'normal' }: BuildIndexOptions = {}) {
+function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, changedPaths, readMode = 'normal' }: BuildIndexOptions = {}) {
   const ownership = inspectBuildOwnership({ force, ignoreRecentBuild, ignoreDaemonOwnership });
   if (ownership.skip) return ownership;
   let lease;
@@ -317,7 +319,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
         if (isBeginBusyFailure(error)) return { skip: true, reason: 'database_busy' };
         throw indexAccessFailure(error);
       }
-      const providerPlan = createProviderIndexPlan(db, registry, { force, readMode });
+      const providerPlan = createProviderIndexPlan(db, registry, { force, changedPaths, readMode });
       const incompleteProviders = [...providerPlan.incompleteProviders].sort();
       const inventoryIssues = [...providerPlan.inventoryIssues];
       // Known-but-unprojectable artifacts are skips, not inventory gaps: they are
@@ -342,6 +344,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
       }
 
       if (force) {
+        let forceCommittedCount = 0;
         try {
           const snapshot = prepareRetainedSnapshot(db, providerPlan.retainedSessions);
           runRetryableWriteTransaction(txDb, () => {
@@ -352,6 +355,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
               db,
               plan: providerPlan,
             });
+            forceCommittedCount = providerResult.committed.length;
             refreshSessionProjectPaths(db, null);
             backfillUnresolvedSessionProjectPathsOnce(db);
             repairOrphanedSessionMetadata(db, providerPlan.items.filter(({ unit }) => unit.preserveSessionHistory).map(({ unit }) => unit.sessionId));
@@ -413,6 +417,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
         return {
           skip: false,
           complete: true,
+          committedCount: forceCommittedCount,
           incompleteProviders,
           inventoryIssues,
           skipped: skippedFiles.length,
@@ -467,13 +472,17 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
       // the build (a half-finalized index would be inconsistent).
       try {
         runRetryableWriteTransaction(txDb, () => {
+          const isInitialBuild = db.prepare("SELECT 1 FROM index_state WHERE jsonl_path = '__last_build__'").get() === undefined;
           // Per-unit paths commit atomically with their provider cursors above;
           // legacy unresolved rows use one explicit, convergent backfill.
           backfillUnresolvedSessionProjectPathsOnce(db);
-          repairOrphanedSessionMetadata(db, providerPlan.items.filter(({ unit }) => unit.preserveSessionHistory).map(({ unit }) => unit.sessionId));
-          backfillSessionTitles(db);
-          healWorkflowParentLinks(db);
-          refreshHandoffEdges(db);
+          // Skip heavy corpus-wide finalize scans when nothing committed on steady-state incremental builds.
+          if (providerResult.committed.length > 0 || isInitialBuild) {
+            repairOrphanedSessionMetadata(db, providerPlan.items.filter(({ unit }) => unit.preserveSessionHistory).map(({ unit }) => unit.sessionId));
+            backfillSessionTitles(db);
+            healWorkflowParentLinks(db);
+            refreshHandoffEdges(db);
+          }
           ensureFtsReady(db);
           syncToolErrorsFtsOnce(db);
           db.prepare("INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__last_build__', ?, 0)").run(Date.now());
@@ -497,6 +506,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
       return {
         skip: false,
         complete: providerResult.complete,
+        committedCount: providerResult.committed.length,
         incompleteProviders,
         inventoryIssues,
         skipped: skippedFiles.length,
